@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     qdrant_path: str = "qdrant_data"
     qdrant_collection: str = "company_knowledge_chunks"
     embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    llm_api_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model_name: str = ""
+    llm_request_timeout_seconds: int = 30
+    use_llm_generation: bool = True
 
     @model_validator(mode="after")
     def validate_production_security(self):

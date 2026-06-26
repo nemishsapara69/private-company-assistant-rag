@@ -13,96 +13,170 @@ type ChatResponse = {
   access_scope: string
 }
 
-type AdminMetrics = {
-  total_queries: number
-  denied_scope_queries: number
-  blocked_injection_queries: number
-  low_confidence_fallbacks: number
+type DocumentItem = {
+  id: number
+  title: string
+  department: string
+  doc_type: string
+  sensitivity: string
+  owner: string
+  allowed_roles: string[]
 }
 
 type Message = {
   id: number
-  kind: 'me' | 'bot'
+  sender: 'user' | 'assistant'
   text: string
-  botLabel?: string
-  payload?: {
-    module: string
-    question: string
-    answer: string
-    citations: string[]
-  }
+  citations?: Citation[]
+  confidence?: number
+  status?: 'ok' | 'blocked'
 }
 
-const quickPrompts: Record<string, string[]> = {
+type AnswerView = {
+  answer: string
+  supportingDetails: string[]
+}
+
+type DemoUser = {
+  name: string
+  username: string
+  password: string
+  role: string
+  module: string
+  description: string
+}
+
+const demoUsers: DemoUser[] = [
+  {
+    name: 'Employee',
+    username: 'alice',
+    password: 'alice123',
+    role: 'employee',
+    module: 'policy',
+    description: 'Can ask general company policy and employee handbook questions.',
+  },
+  {
+    name: 'Manager',
+    username: 'bob',
+    password: 'bob123',
+    role: 'manager',
+    module: 'manager',
+    description: 'Can access manager approval playbook and employee policy.',
+  },
+  {
+    name: 'HR Team',
+    username: 'hr_admin',
+    password: 'hr123',
+    role: 'hr',
+    module: 'hr',
+    description: 'Can answer leave, attendance, and confidential HR case questions.',
+  },
+  {
+    name: 'IT Team',
+    username: 'it_admin',
+    password: 'it123',
+    role: 'it',
+    module: 'it',
+    description: 'Can access IT security and access policy.',
+  },
+  {
+    name: 'Admin',
+    username: 'super_admin',
+    password: 'admin123',
+    role: 'admin',
+    module: 'policy',
+    description: 'Can see all modules and all seeded knowledge documents.',
+  },
+]
+
+const modules = [
+  { id: 'policy', label: 'Company Policy' },
+  { id: 'hr', label: 'HR' },
+  { id: 'it', label: 'IT' },
+  { id: 'manager', label: 'Manager' },
+]
+
+const starterQuestions: Record<string, string[]> = {
+  policy: [
+    'What are the company office hours?',
+    'How many leave days do employees get?',
+    'Who approves policy exceptions?',
+  ],
   hr: [
     'When is a medical certificate required?',
-    'How many days before leave should I apply?',
+    'How should HR handle confidential cases?',
+    'What happens after 3 days of unapproved absence?',
   ],
   it: [
     'What is the minimum password length?',
-    'How do I reset VPN credentials?',
-  ],
-  policy: [
-    'What are the general leave rules?',
-    'Who approves policy exceptions?',
+    'When is VPN access approved?',
+    'How quickly should lost laptops be reported?',
   ],
   manager: [
-    'How should managers approve leave?',
-    'What manager workflows are documented?',
+    'How fast should managers review leave?',
+    'When should a manager escalate leave to HR?',
+    'What should managers document monthly?',
   ],
 }
 
+const parseAnswer = (text: string): AnswerView | null => {
+  if (!text.startsWith('Answer:')) return null
+
+  const supportingMarker = '\n\nSupporting policy details:\n'
+  const [answerBlock, rest = ''] = text.split(supportingMarker)
+
+  return {
+    answer: answerBlock.replace('Answer:', '').trim(),
+    supportingDetails: rest
+      .split('\n')
+      .map((line) => line.replace(/^- /, '').trim())
+      .filter(Boolean),
+  }
+}
+
+const evidenceLabel = (confidence?: number) => {
+  if (typeof confidence !== 'number') return ''
+  if (confidence >= 0.75) return 'Strong evidence match'
+  if (confidence >= 0.5) return 'Good evidence match'
+  return 'Weak evidence match'
+}
+
 function App() {
-  const [username, setUsername] = useState('hr_admin')
-  const [password, setPassword] = useState('hr123')
-  const [moduleName, setModuleName] = useState('hr')
-  const [question, setQuestion] = useState('')
+  const [selectedUser, setSelectedUser] = useState(demoUsers[0])
+  const [username, setUsername] = useState(demoUsers[0].username)
+  const [password, setPassword] = useState(demoUsers[0].password)
+  const [moduleName, setModuleName] = useState(demoUsers[0].module)
   const [token, setToken] = useState('')
   const [role, setRole] = useState('')
-  const [loginState, setLoginState] = useState('Not logged in')
+  const [question, setQuestion] = useState(starterQuestions.policy[0])
   const [messages, setMessages] = useState<Message[]>([])
-  const [metrics, setMetrics] = useState('')
+  const [documents, setDocuments] = useState<DocumentItem[]>([])
+  const [status, setStatus] = useState('Choose a demo user and sign in.')
   const [isLoggingIn, setIsLoggingIn] = useState(false)
   const [isAsking, setIsAsking] = useState(false)
-  const [isLoadingMetrics, setIsLoadingMetrics] = useState(false)
-  const [toast, setToast] = useState('')
+  const [isLoadingDocs, setIsLoadingDocs] = useState(false)
 
-  const quickList = useMemo(() => quickPrompts[moduleName] || [], [moduleName])
-  const parsedMetrics = useMemo(() => {
-    if (!metrics || metrics.startsWith('Login') || metrics.startsWith('Metrics') || metrics.startsWith('Failed')) {
-      return null
-    }
-    try {
-      return JSON.parse(metrics) as AdminMetrics
-    } catch {
-      return null
-    }
-  }, [metrics])
+  const availableQuestions = useMemo(() => starterQuestions[moduleName] || [], [moduleName])
 
-  const pushMessage = (message: Omit<Message, 'id'>, owner = username.trim().toLowerCase()) => {
-    setMessages((prev) => {
-      const next = [...prev, { id: prev.length + 1, ...message }]
-      localStorage.setItem(`chat_history_${owner}`, JSON.stringify(next))
-      return next
-    })
+  const chooseUser = (user: DemoUser) => {
+    setSelectedUser(user)
+    setUsername(user.username)
+    setPassword(user.password)
+    setModuleName(user.module)
+    setQuestion(starterQuestions[user.module][0])
+    setToken('')
+    setRole('')
+    setDocuments([])
+    setMessages([])
+    setStatus(`${user.name} selected. Sign in to test role-based RAG.`)
   }
 
-  const normalizeHistory = (history: Message[]): Message[] => {
-    return history.map((item, index) => {
-      const fallbackLabel = item.payload?.module ? item.payload.module.toUpperCase() : 'BOT'
-      return {
-        id: index + 1,
-        kind: item.kind,
-        text: item.text,
-        botLabel: item.kind === 'bot' ? item.botLabel || fallbackLabel : undefined,
-        payload: item.payload,
-      }
-    })
-  }
-
-  const showToast = (text: string) => {
-    setToast(text)
-    window.setTimeout(() => setToast(''), 2400)
+  const switchUser = () => {
+    setToken('')
+    setRole('')
+    setDocuments([])
+    setMessages([])
+    setStatus('Choose a demo user and sign in.')
   }
 
   const login = async () => {
@@ -115,46 +189,62 @@ function App() {
       })
 
       if (!response.ok) {
-        setLoginState('Login failed')
-        showToast('Login failed. Please check credentials.')
+        setStatus('Login failed. Check username and password.')
         return
       }
 
       const data = await response.json()
-      const owner = username.trim().toLowerCase()
-      const history = localStorage.getItem(`chat_history_${owner}`)
-      setMessages(history ? normalizeHistory(JSON.parse(history) as Message[]) : [])
       setToken(data.access_token)
       setRole(data.role)
-      setLoginState(`Logged in as ${username} (${data.role})`)
-      pushMessage(
+      setStatus(`Signed in as ${username} (${data.role}). Ask a question now.`)
+      setMessages([
         {
-          kind: 'bot',
-          text: `Session ready for ${data.role}.`,
-          botLabel: data.role.toUpperCase(),
+          id: 1,
+          sender: 'assistant',
+          text: `Hello ${selectedUser.name}. I will answer only from documents your role can access.`,
         },
-        owner,
-      )
-    } catch (error) {
-      showToast('Network error while logging in.')
+      ])
+      await loadDocuments(data.access_token)
+    } catch {
+      setStatus('Backend is not reachable. Please check the API server.')
     } finally {
       setIsLoggingIn(false)
     }
   }
 
-  const askAssistant = async () => {
-    if (!token) {
-      pushMessage({ kind: 'bot', text: 'Please login first.' })
-      return
+  const loadDocuments = async (authToken = token) => {
+    if (!authToken) return
+    setIsLoadingDocs(true)
+    try {
+      const response = await fetch('/api/v1/documents', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      })
+      if (response.ok) {
+        const data = await response.json()
+        setDocuments(data.documents || [])
+      }
+    } finally {
+      setIsLoadingDocs(false)
     }
-    if (!question.trim()) {
-      return
-    }
+  }
 
-    const asked = question.trim()
-    pushMessage({ kind: 'me', text: asked })
+  const askQuestion = async () => {
+    if (!token) {
+      setStatus('Please sign in first.')
+      return
+    }
+    const cleanQuestion = question.trim()
+    if (!cleanQuestion) return
+
+    const userMessage: Message = {
+      id: messages.length + 1,
+      sender: 'user',
+      text: cleanQuestion,
+    }
+    setMessages((current) => [...current, userMessage])
     setQuestion('')
     setIsAsking(true)
+    setStatus('Searching authorized company documents...')
 
     try {
       const response = await fetch('/api/v1/chat', {
@@ -163,290 +253,230 @@ function App() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ question: asked, module: moduleName }),
+        body: JSON.stringify({ module: moduleName, question: cleanQuestion }),
       })
 
       if (!response.ok) {
-        const err = await response.json()
-        pushMessage({
-          kind: 'bot',
-          text: `Request failed: ${err.detail || response.statusText}`,
-        })
-        showToast('Chat request failed.')
+        const error = await response.json()
+        setMessages((current) => [
+          ...current,
+          {
+            id: current.length + 1,
+            sender: 'assistant',
+            text: error.detail || 'This request is not allowed for the current role.',
+            status: 'blocked',
+          },
+        ])
+        setStatus('Role or security guardrail blocked the request.')
         return
       }
 
       const data = (await response.json()) as ChatResponse
-      const citationText = data.citations.map((item) => `${item.document} / ${item.section}`)
-      pushMessage({
-        kind: 'bot',
-        text: data.answer,
-        botLabel: moduleName.toUpperCase(),
-        payload: {
-          module: moduleName,
-          question: asked,
-          answer: data.answer,
-          citations: citationText,
+      setMessages((current) => [
+        ...current,
+        {
+          id: current.length + 1,
+          sender: 'assistant',
+          text: data.answer,
+          citations: data.citations,
+          confidence: data.confidence,
+          status: 'ok',
         },
-      })
+      ])
+      setStatus(`Answered from ${data.access_scope}.`)
     } catch {
-      showToast('Network error while asking assistant.')
+      setStatus('Unable to ask the assistant. Please check the backend.')
     } finally {
       setIsAsking(false)
     }
   }
 
-  const submitFeedback = async (helpful: boolean, payload: NonNullable<Message['payload']>) => {
-    if (!token) {
-      return
-    }
-
-    const response = await fetch('/api/v1/feedback', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        module: payload.module,
-        question: payload.question,
-        answer: payload.answer,
-        citations: payload.citations,
-        helpful,
-        comment: '',
-      }),
-    })
-    if (!response.ok) {
-      showToast('Feedback save failed.')
-      return
-    }
-    showToast('Feedback saved.')
-  }
-
-  const fetchMetrics = async () => {
-    if (!token) {
-      setMetrics('Login required.')
-      return
-    }
-
-    setIsLoadingMetrics(true)
-    try {
-      const response = await fetch('/api/v1/admin/metrics', {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (!response.ok) {
-        setMetrics('Metrics available only for admin users.')
-        return
-      }
-
-      const data = await response.json()
-      setMetrics(JSON.stringify(data, null, 2))
-    } catch {
-      setMetrics('Failed to load metrics.')
-    } finally {
-      setIsLoadingMetrics(false)
-    }
-  }
-
-  const clearHistory = () => {
-    const owner = username.trim().toLowerCase()
-    localStorage.removeItem(`chat_history_${owner}`)
-    setMessages([])
-  }
-
   return (
-    <div className="pageShell">
-      <div className="sideDecor left" aria-hidden="true">
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="16" y="10" width="32" height="44" rx="6" />
-          <circle cx="32" cy="24" r="7" />
-          <path d="M23 41c2.5-4.5 6.5-6.5 9-6.5S38.5 36.5 41 41" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="12" y="22" width="40" height="28" rx="4" />
-          <path d="M24 22v-6h16v6" />
-          <path d="M12 34h40" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="14" y="12" width="36" height="40" rx="4" />
-          <path d="M23 12v-4h18v4" />
-          <path d="M22 24h20M22 31h20M22 38h14" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="10" y="18" width="44" height="26" rx="3" />
-          <path d="M24 50h16" />
-          <path d="M28 44v6M36 44v6" />
-        </svg>
-      </div>
-      <div className="sideDecor right" aria-hidden="true">
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="15" y="10" width="34" height="44" rx="2" />
-          <path d="M24 18h4M36 18h4M24 26h4M36 26h4M24 34h4M36 34h4M24 42h4M36 42h4" />
-          <path d="M30 54v-8h4v8" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <path d="M14 46h36" />
-          <path d="M18 46V22h28v24" />
-          <path d="M24 22v-7h16v7" />
-          <circle cx="28" cy="33" r="2" />
-          <circle cx="36" cy="33" r="2" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <circle cx="24" cy="22" r="6" />
-          <circle cx="40" cy="22" r="6" />
-          <path d="M16 40c2-5 5.5-8 8-8s6 3 8 8" />
-          <path d="M32 40c2-5 5.5-8 8-8s6 3 8 8" />
-        </svg>
-        <svg className="sideIcon" viewBox="0 0 64 64" fill="none">
-          <rect x="14" y="16" width="36" height="26" rx="4" />
-          <path d="M22 48h20" />
-          <path d="M27 42v6M37 42v6" />
-        </svg>
-      </div>
-
-      <div className="app">
-        {toast ? <div className="toast">{toast}</div> : null}
-        <header className="hero">
-        <div className="heroTop">
-          <div>
-            <p className="eyebrow">Enterprise RAG Console</p>
-            <h1>Private Company Assistant</h1>
-            <p>Role-aware chat with citations, feedback loops, and admin signals.</p>
-          </div>
-          <div className="heroPills">
-            <span className="pill">role={role || 'guest'}</span>
-          </div>
+    <div className="appShell">
+      <header className="header">
+        <div>
+          <p className="eyebrow">Company RAG Assistant</p>
+          <h1>Ask company policy questions with role-based answers</h1>
+          <p className="subtitle">
+            Demo data is already stored in the local knowledge base for employees, managers, HR, IT, and admins.
+          </p>
         </div>
-        <div className="heroStats">
-          <div className="statCard">
-            <strong>{messages.length}</strong>
-            <span>Messages</span>
-          </div>
-          <div className="statCard">
-            <strong>{moduleName.toUpperCase()}</strong>
-            <span>Current Module</span>
-          </div>
-          <div className="statCard">
-            <strong>{token ? 'Active' : 'Idle'}</strong>
-            <span>Session State</span>
-          </div>
+        <div className={token ? 'sessionBadge active' : 'sessionBadge'}>
+          {token ? `Signed in: ${role}` : 'Not signed in'}
         </div>
       </header>
 
-        <div className="layout">
-        <aside className="sidebar">
-          <p className="sectionTitle">Session</p>
-          <label>Username</label>
-          <input value={username} onChange={(e) => setUsername(e.target.value)} />
-          <label>Password</label>
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
-          <button onClick={login} disabled={isLoggingIn}>{isLoggingIn ? 'Logging in...' : 'Login'}</button>
-          <button className="secondary" onClick={clearHistory}>Clear Chat History</button>
-          <p className="meta">{loginState}</p>
-
-          <p className="sectionTitle">Module</p>
-          <select value={moduleName} onChange={(e) => setModuleName(e.target.value)}>
-            <option value="hr">hr</option>
-            <option value="it">it</option>
-            <option value="policy">policy</option>
-            <option value="manager">manager</option>
-          </select>
-
-          <div className="roleDeck">
-            <button
-              className={`roleTile ${moduleName === 'policy' ? 'active' : ''}`}
-              onClick={() => setModuleName('policy')}
-            >
-              <span className="roleCode">EMPLOYEE</span>
-              <strong>Employee Desk</strong>
-              <small>Leave rules, handbook basics, policy lookup.</small>
-            </button>
-            <button
-              className={`roleTile ${moduleName === 'hr' ? 'active' : ''}`}
-              onClick={() => setModuleName('hr')}
-            >
-              <span className="roleCode">HR</span>
-              <strong>HR Desk</strong>
-              <small>Approvals, certificates, compliance workflow notes.</small>
-            </button>
-            <button
-              className={`roleTile ${moduleName === 'manager' ? 'active' : ''}`}
-              onClick={() => setModuleName('manager')}
-            >
-              <span className="roleCode">MANAGER</span>
-              <strong>Manager Desk</strong>
-              <small>Escalations, approvals, and team-level governance.</small>
-            </button>
+      <main className="mainGrid">
+        <section className="card userCard">
+          <div className="cardTitle">
+            <span>Step 1</span>
+            <h2>Choose user role</h2>
           </div>
 
-          <div className="quick">
-            {quickList.map((prompt) => (
-              <button key={prompt} className="quickBtn" onClick={() => setQuestion(prompt)}>
-                {prompt}
+          <div className="roleList">
+            {demoUsers.map((user) => (
+              <button
+                key={user.username}
+                className={selectedUser.username === user.username ? 'roleButton selected' : 'roleButton'}
+                onClick={() => chooseUser(user)}
+              >
+                <strong>{user.name}</strong>
+                <span>{user.description}</span>
               </button>
             ))}
           </div>
 
-          <p className="sectionTitle">Admin</p>
-          <button className="secondary" onClick={fetchMetrics} disabled={isLoadingMetrics}>
-            {isLoadingMetrics ? 'Loading Metrics...' : 'Fetch Metrics'}
-          </button>
-          <pre className="metrics">{metrics}</pre>
-        </aside>
+          {token ? (
+            <div className="sessionBox">
+              <span className="sessionLabel">Signed in</span>
+              <strong>{selectedUser.name}</strong>
+              <p>{username} / {role}</p>
+              <button className="secondaryButton fullButton" onClick={switchUser}>
+                Switch user
+              </button>
+            </div>
+          ) : (
+            <div className="loginBox">
+              <label>Username</label>
+              <input value={username} onChange={(event) => setUsername(event.target.value)} />
+              <label>Password</label>
+              <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
+              <button className="primaryButton" onClick={login} disabled={isLoggingIn}>
+                {isLoggingIn ? 'Signing in...' : 'Sign in'}
+              </button>
+            </div>
+          )}
+        </section>
 
-        <main className="chatArea">
-          <div className="kpiStrip">
-            <div className="kpi">
-              <span>Total</span>
-              <strong>{parsedMetrics?.total_queries ?? '-'}</strong>
+        <section className="card chatCard">
+          <div className="cardTitle rowTitle">
+            <div>
+              <span>Step 2</span>
+              <h2>Ask the chatbot</h2>
             </div>
-            <div className="kpi">
-              <span>Denied</span>
-              <strong>{parsedMetrics?.denied_scope_queries ?? '-'}</strong>
-            </div>
-            <div className="kpi">
-              <span>Blocked</span>
-              <strong>{parsedMetrics?.blocked_injection_queries ?? '-'}</strong>
-            </div>
-            <div className="kpi">
-              <span>Fallbacks</span>
-              <strong>{parsedMetrics?.low_confidence_fallbacks ?? '-'}</strong>
-            </div>
+            <select value={moduleName} onChange={(event) => setModuleName(event.target.value)}>
+              {modules.map((item) => (
+                <option key={item.id} value={item.id}>{item.label}</option>
+              ))}
+            </select>
           </div>
 
-          <div className="messages">
-            {messages.length === 0 ? (
-              <div className="emptyState">
-                Ask your first question to start a traceable conversation with citations.
-              </div>
-            ) : null}
-            {messages.map((msg) => (
-              <div key={msg.id} className={`msgRow ${msg.kind === 'me' ? 'meRow' : 'botRow'}`}>
-                <div className={`avatar ${msg.kind === 'me' ? 'avatarMe' : 'avatarBot'}`}>
-                  {msg.kind === 'me' ? 'YOU' : msg.botLabel || 'BOT'}
-                </div>
-                <div className={`message ${msg.kind === 'me' ? 'me' : 'bot'}`}>
-                  <div className="msgText">{msg.text}</div>
-                  {msg.kind === 'bot' && msg.payload ? (
-                    <div className="feedbackRow">
-                      <button className="secondary small" onClick={() => submitFeedback(true, msg.payload!)}>Helpful</button>
-                      <button className="secondary small" onClick={() => submitFeedback(false, msg.payload!)}>Not helpful</button>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
+          <div className="questionChips">
+            {availableQuestions.map((item) => (
+              <button key={item} onClick={() => setQuestion(item)}>{item}</button>
             ))}
           </div>
 
-          <textarea
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Ask a policy or process question..."
-          />
-          <button onClick={askAssistant} disabled={isAsking}>{isAsking ? 'Asking...' : 'Ask Assistant'}</button>
-        </main>
-        </div>
-      </div>
+          <div className="chatWindow">
+            {messages.map((message) => {
+              const parsed = message.sender === 'assistant' ? parseAnswer(message.text) : null
+              return (
+                    <article
+                      key={message.id}
+                      className={message.sender === 'user' ? 'message mine' : `message ${message.status === 'blocked' ? 'blocked' : ''}`}
+                    >
+                      <div className="messageLabel">
+                        <strong>{message.sender === 'user' ? 'You' : 'Company Assistant'}</strong>
+                        {message.confidence ? (
+                          <span>{evidenceLabel(message.confidence)} - {Math.round(message.confidence * 100)}%</span>
+                        ) : null}
+                      </div>
+
+                      {parsed ? (
+                        <div className="answerCard">
+                          <section className="answerSection primaryAnswer">
+                            <span>Answer</span>
+                            <p>{parsed.answer}</p>
+                          </section>
+
+                          {parsed.supportingDetails.length ? (
+                            <section className="answerSection">
+                              <span>Supporting policy details</span>
+                              <ul>
+                                {parsed.supportingDetails.map((detail) => (
+                                  <li key={detail}>{detail}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          ) : null}
+
+                        </div>
+                      ) : (
+                        <p>{message.text}</p>
+                      )}
+                    </article>
+              )
+            })}
+            {!messages.length ? (
+              <div className="emptyChat">
+                Sign in and ask a question. The answer will come from authorized RAG documents only.
+              </div>
+            ) : null}
+          </div>
+
+          <div className="askBox">
+            <textarea
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  if (!isAsking) {
+                    void askQuestion()
+                  }
+                }
+              }}
+              placeholder="Type your question here..."
+            />
+            <button className="primaryButton" onClick={askQuestion} disabled={isAsking}>
+              {isAsking ? 'Searching...' : 'Ask'}
+            </button>
+          </div>
+          <p className="statusLine">{status}</p>
+        </section>
+
+        <aside className="card dataCard">
+          <div className="cardTitle rowTitle">
+            <div>
+              <span>Step 3</span>
+              <h2>See available data</h2>
+            </div>
+            <button className="secondaryButton" onClick={() => loadDocuments()} disabled={isLoadingDocs || !token}>
+              Refresh
+            </button>
+          </div>
+
+          <div className="ruleBox">
+            <strong>Role-based rule</strong>
+            <p>
+              The chatbot first checks your login role, then retrieves only documents allowed for that role and selected module.
+            </p>
+          </div>
+
+          <div className="trustBox">
+            <strong>How to trust an answer</strong>
+            <ol>
+              <li>Use answers only when they match the company policy data available to your role.</li>
+              <li>Use the evidence match as a retrieval-strength signal, not a truth guarantee.</li>
+              <li>If the answer is weak or unclear, ask HR, IT, or admin to verify the source document.</li>
+            </ol>
+          </div>
+
+          <div className="documentList">
+            {documents.map((doc) => (
+              <article key={doc.id} className="documentItem">
+                <strong>{doc.title}</strong>
+                <span>{doc.department} - {doc.doc_type}</span>
+                <small>Allowed: {doc.allowed_roles.join(', ')}</small>
+              </article>
+            ))}
+            {!documents.length ? (
+              <p className="muted">Sign in to view documents visible to the selected role.</p>
+            ) : null}
+          </div>
+
+        </aside>
+      </main>
     </div>
   )
 }

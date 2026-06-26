@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.models import Document, DocumentChunk
 from app.schemas.chat import Citation
 from app.services.embedding_service import embed_query
+from app.services.llm_service import generate_answer_with_llm
 from app.services.security_guardrails import payload_matches_module, payload_role_allowed
 from app.services.vector_store import semantic_search
 
@@ -93,7 +94,7 @@ def _doc_matches_module(doc: Document, module: str) -> bool:
     return True
 
 
-def _best_snippet(text: str, question: str, max_sentences: int = 2, max_chars: int = 420) -> str:
+def _best_snippet(text: str, question: str, max_sentences: int = 1, max_chars: int = 260) -> str:
     sentences = _sentence_split(text)
     if not sentences:
         return text[:max_chars].strip()
@@ -159,7 +160,7 @@ def _collect_keyword_candidates(question: str, module: str, role: str, db: Sessi
     return candidates
 
 
-def _merge_semantic_hits(question: str, module: str, role: str) -> dict[tuple[int, int], _Candidate]:
+def _merge_semantic_hits(question: str, module: str, role: str, db: Session) -> dict[tuple[int, int], _Candidate]:
     candidates: dict[tuple[int, int], _Candidate] = {}
     try:
         query_vector = embed_query(question)
@@ -177,6 +178,14 @@ def _merge_semantic_hits(question: str, module: str, role: str) -> dict[tuple[in
         chunk_index = int(payload.get("chunk_index", 0) or 0)
         if document_id <= 0:
             continue
+        doc = db.execute(select(Document).where(Document.id == document_id)).scalar_one_or_none()
+        if not doc:
+            continue
+        roles = [item.strip() for item in doc.allowed_roles.split(",") if item.strip()]
+        if role != "admin" and role not in roles:
+            continue
+        if not _doc_matches_module(doc, module):
+            continue
         key = (document_id, chunk_index)
         semantic_score = max(0.0, float(hit.score))
         content = str(payload.get("content", "")).strip()
@@ -187,7 +196,7 @@ def _merge_semantic_hits(question: str, module: str, role: str) -> dict[tuple[in
         if current is None:
             candidates[key] = _Candidate(
                 document_id=document_id,
-                title=str(payload.get("title", "Untitled Document")),
+                title=doc.title,
                 chunk_index=chunk_index,
                 content=content,
                 source_page=str(payload.get("source_page", "") or ""),
@@ -201,7 +210,7 @@ def _merge_semantic_hits(question: str, module: str, role: str) -> dict[tuple[in
 
 def retrieve_answer(question: str, module: str, role: str, db: Session) -> tuple[str, list[Citation], float, str]:
     access_scope = _module_to_scope(module)
-    semantic_candidates = _merge_semantic_hits(question=question, module=module, role=role)
+    semantic_candidates = _merge_semantic_hits(question=question, module=module, role=role, db=db)
     keyword_candidates = _collect_keyword_candidates(question=question, module=module, role=role, db=db)
 
     merged: dict[tuple[int, int], _Candidate] = {}
@@ -232,14 +241,21 @@ def retrieve_answer(question: str, module: str, role: str, db: Session) -> tuple
     for candidate in merged.values():
         snippet = _best_snippet(candidate.content, question=question)
         candidate.rerank_score = min(1.0, _sentence_match_score(snippet, question) / 10.0)
-        combined = (0.60 * candidate.semantic_score) + (0.25 * candidate.lexical_score) + (0.15 * candidate.rerank_score)
+        semantic_blend = (0.60 * candidate.semantic_score) + (0.25 * candidate.lexical_score) + (0.15 * candidate.rerank_score)
+        keyword_blend = (0.10 * candidate.semantic_score) + (0.65 * candidate.lexical_score) + (0.25 * candidate.rerank_score)
+        combined = max(semantic_blend, keyword_blend)
         reranked.append((combined, candidate, snippet))
 
     reranked.sort(key=lambda item: (item[0], item[1].semantic_score, item[1].lexical_score), reverse=True)
 
-    selected = reranked[:3]
-    top_combined = selected[0][0]
-    if top_combined < 0.22:
+    top_combined = reranked[0][0]
+    selected = [
+        item for item in reranked[:3]
+        if item[0] >= max(0.24, top_combined * 0.82)
+    ]
+    if not selected:
+        selected = [reranked[0]]
+    if top_combined < 0.18:
         return (
             "I do not know based on the authorized knowledge sources right now.",
             [],
@@ -248,6 +264,7 @@ def retrieve_answer(question: str, module: str, role: str, db: Session) -> tuple
         )
 
     answer_parts: list[str] = []
+    context_blocks: list[str] = []
     citations: list[Citation] = []
     seen_snippets: set[str] = set()
     for _, candidate, snippet in selected:
@@ -255,7 +272,10 @@ def retrieve_answer(question: str, module: str, role: str, db: Session) -> tuple
         if normalized_snippet in seen_snippets:
             continue
         seen_snippets.add(normalized_snippet)
-        answer_parts.append(f"- {snippet}")
+        answer_parts.append(snippet)
+        context_blocks.append(
+            f"Source: {candidate.title} | Section: {_citation_section(candidate.chunk_index, candidate.source_page)}\n{candidate.content}"
+        )
         citations.append(
             Citation(
                 document=candidate.title,
@@ -272,5 +292,16 @@ def retrieve_answer(question: str, module: str, role: str, db: Session) -> tuple
         )
 
     confidence = min(0.95, max(0.35, 0.2 + (0.75 * min(1.0, top_combined))))
-    answer = "Based on authorized hybrid matches:\n" + "\n".join(answer_parts)
+    answer = "Answer:\n" + answer_parts[0]
+    if len(answer_parts) > 1:
+        supporting_details = "\n".join(f"- {part}" for part in answer_parts[1:])
+        answer += "\n\nSupporting policy details:\n" + supporting_details
+    llm_answer = generate_answer_with_llm(
+        question=question,
+        role=role,
+        module=module,
+        context_blocks=context_blocks,
+    )
+    if llm_answer:
+        answer = llm_answer
     return answer, citations, confidence, access_scope
